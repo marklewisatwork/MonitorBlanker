@@ -16,7 +16,9 @@ starts it with `-ExecutionPolicy Bypass` for that one run.
 ## Tray menu
 
 - **Blank these monitors when not in use**: a checkbox per monitor
-- **Turn off instead of blanking**: per monitor; disconnects it from Windows (not the main monitor)
+- **Turn off instead of blanking**: tick monitors (not the main one) to have them removed from the
+  desktop, all together once every ticked monitor is idle, so they go into standby and the GPU can idle.
+  Windows' full display layout is saved first and put back exactly, so monitor order never changes.
 - **Turn monitors back on (Ctrl+Alt+M)**: also by double-clicking the tray icon, or pushing the
   mouse against the edge where a turned-off monitor sits
 - **Blank after**: 30 seconds to 30 minutes
@@ -30,7 +32,7 @@ starts it with `-ExecutionPolicy Bypass` for that one run.
 
 - `config.json`: settings
 - `log.txt`: what was blanked, woken or turned off, and why
-- `disconnected.json`: monitors currently turned off, so they can be restored after a crash
+- `disconnected.json`: the saved layout while monitors are off, so it can be restored after a crash
 
 If you are ever left with only one screen, press **Win+P, then Extend**.
 

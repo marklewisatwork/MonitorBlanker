@@ -4,7 +4,8 @@
   Blanks (black screen or a dim drifting clock) any monitor you haven't used for a while.
   "Used" = the mouse pointer is on it, or the active window is on it.
   Blanking pauses while any app on your "don't blank" list is running.
-  Monitors set to "turn off" are disconnected from Windows instead, so they sleep and the GPU can idle.
+  Monitors set to "turn off" are removed from the Windows desktop instead, all together once every one of them
+  is idle, so they sleep and the GPU can idle. The exact layout is saved and put back, so their order never changes.
   Bring them back with Ctrl+Alt+M, the tray icon, pushing the mouse against their edge, or a listed app starting.
   Right-click the tray icon to choose which monitors, the delay, the style and the app list.
   Settings: %APPDATA%\MonitorBlanker\config.json
@@ -88,6 +89,10 @@ namespace MonitorBlanker
             [FieldOffset(0)] public uint infoType;
             [FieldOffset(4)] public uint id;
             [FieldOffset(8)] public LUID adapterId;
+            // The rest of the 64-byte union, declared so copies keep every byte.
+            [FieldOffset(16)] public uint u0; [FieldOffset(20)] public uint u1; [FieldOffset(24)] public uint u2; [FieldOffset(28)] public uint u3;
+            [FieldOffset(32)] public uint u4; [FieldOffset(36)] public uint u5; [FieldOffset(40)] public uint u6; [FieldOffset(44)] public uint u7;
+            [FieldOffset(48)] public uint u8; [FieldOffset(52)] public uint u9; [FieldOffset(56)] public uint u10; [FieldOffset(60)] public uint u11;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -110,10 +115,22 @@ namespace MonitorBlanker
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string viewGdiDeviceName;
         }
 
-        [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPaths, out uint numModes);
-        [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PATH_INFO[] paths, ref uint numModes, [Out] MODE_INFO[] modes, IntPtr topology);
-        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TARGET_DEVICE_NAME info);
-        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SOURCE_DEVICE_NAME info);
+        [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPaths, out uint numModes);
+        [DllImport("user32.dll")] public static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PATH_INFO[] paths, ref uint numModes, [Out] MODE_INFO[] modes, IntPtr topology);
+        [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref TARGET_DEVICE_NAME info);
+        [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref SOURCE_DEVICE_NAME info);
+
+        // "\\.\DISPLAY3"-style name for a display source, or "" if unknown.
+        public static string SourceNameOf(LUID adapterId, uint sourceId)
+        {
+            var src = new SOURCE_DEVICE_NAME();
+            src.header.type = 1; // GET_SOURCE_NAME
+            src.header.size = (uint)Marshal.SizeOf(typeof(SOURCE_DEVICE_NAME));
+            src.header.adapterId = adapterId;
+            src.header.id = sourceId;
+            if (DisplayConfigGetDeviceInfo(ref src) != 0 || src.viewGdiDeviceName == null) return "";
+            return src.viewGdiDeviceName;
+        }
 
         // Returns e.g. "\\.\DISPLAY1" -> "AW3423DWF". Empty if anything fails.
         public static Dictionary<string, string> GetMonitorNames()
@@ -152,72 +169,149 @@ namespace MonitorBlanker
         }
     }
 
-    // Disconnects a monitor from the Windows desktop (it then gets no signal and sleeps) and reconnects it.
-    public static class DisplayCtl
+    // Turns monitors off by applying Windows' display layout without them, and back on by re-applying
+    // the exact saved layout. The layout is tied to the physical monitors and connectors, so position
+    // and order come back exactly, even though Windows may renumber DISPLAY1/2/3 meanwhile.
+    public static class Topology
     {
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        public struct DEVMODE
+        [DllImport("user32.dll")]
+        static extern int SetDisplayConfig(uint numPaths, [In] Native.PATH_INFO[] paths, uint numModes, [In] Native.MODE_INFO[] modes, uint flags);
+
+        const uint QDC_ONLY_ACTIVE_PATHS = 0x2;
+        const uint SDC_TOPOLOGY_EXTEND = 0x4, SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20, SDC_APPLY = 0x80;
+        const uint SDC_SAVE_TO_DATABASE = 0x200, SDC_ALLOW_CHANGES = 0x400;
+        const uint INVALID_INDEX = 0xFFFFFFFF;
+
+        static Native.PATH_INFO[] savedPaths;
+        static Native.MODE_INFO[] savedModes;
+
+        public static bool HasSaved { get { return savedPaths != null; } }
+
+        static bool Query(out Native.PATH_INFO[] paths, out Native.MODE_INFO[] modes)
         {
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
-            public ushort dmSpecVersion; public ushort dmDriverVersion; public ushort dmSize; public ushort dmDriverExtra;
-            public uint dmFields;
-            public int dmPositionX; public int dmPositionY;
-            public uint dmDisplayOrientation; public uint dmDisplayFixedOutput;
-            public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
-            public ushort dmLogPixels;
-            public uint dmBitsPerPel; public uint dmPelsWidth; public uint dmPelsHeight; public uint dmDisplayFlags;
-            public uint dmDisplayFrequency; public uint dmICMMethod; public uint dmICMIntent; public uint dmMediaType;
-            public uint dmDitherType; public uint dmReserved1; public uint dmReserved2; public uint dmPanningWidth; public uint dmPanningHeight;
+            paths = null; modes = null;
+            uint np, nm;
+            if (Native.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out np, out nm) != 0) return false;
+            var p = new Native.PATH_INFO[np];
+            var m = new Native.MODE_INFO[nm];
+            if (Native.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref np, p, ref nm, m, IntPtr.Zero) != 0) return false;
+            Array.Resize(ref p, (int)np);
+            Array.Resize(ref m, (int)nm);
+            paths = p; modes = m;
+            return true;
         }
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string deviceName, ref DEVMODE devMode, IntPtr hwnd, uint flags, IntPtr lParam);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string deviceName, IntPtr devMode, IntPtr hwnd, uint flags, IntPtr lParam);
-
-        const int ENUM_CURRENT_SETTINGS = -1;
-        const uint DM_POSITION = 0x20, DM_BITSPERPEL = 0x40000, DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000, DM_DISPLAYFREQUENCY = 0x400000;
-        const uint CDS_UPDATEREGISTRY = 0x1, CDS_NORESET = 0x10000000;
-
-        static DEVMODE NewMode()
+        static uint Remap(uint oldIndex, Native.MODE_INFO[] modes, List<Native.MODE_INFO> kept, Dictionary<uint, uint> map)
         {
-            var dm = new DEVMODE();
-            dm.dmDeviceName = "";
-            dm.dmFormName = "";
-            dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODE));
-            return dm;
+            if (oldIndex == INVALID_INDEX || oldIndex >= modes.Length) return oldIndex;
+            uint ni;
+            if (!map.TryGetValue(oldIndex, out ni))
+            {
+                ni = (uint)kept.Count;
+                kept.Add(modes[oldIndex]);
+                map[oldIndex] = ni;
+            }
+            return ni;
         }
 
-        // x, y, width, height, refresh rate, bits per pixel - or null if the monitor isn't on the desktop.
-        public static int[] GetMode(string device)
+        // Returns 0 on success; -1 if none of the names are on the desktop; -2 if the layout can't be read.
+        public static int TurnOff(string[] gdiNames)
         {
-            var dm = NewMode();
-            if (!EnumDisplaySettings(device, ENUM_CURRENT_SETTINGS, ref dm) || dm.dmPelsWidth == 0) return null;
-            return new int[] { dm.dmPositionX, dm.dmPositionY, (int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency, (int)dm.dmBitsPerPel };
+            Native.PATH_INFO[] paths; Native.MODE_INFO[] modes;
+            if (!Query(out paths, out modes)) return -2;
+
+            var off = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in gdiNames) off[n] = true;
+            var keptPaths = new List<Native.PATH_INFO>();
+            var keptModes = new List<Native.MODE_INFO>();
+            var map = new Dictionary<uint, uint>();
+            foreach (var path in paths)
+            {
+                if (off.ContainsKey(Native.SourceNameOf(path.sourceInfo.adapterId, path.sourceInfo.id))) continue;
+                var p = path;
+                p.sourceInfo.modeInfoIdx = Remap(p.sourceInfo.modeInfoIdx, modes, keptModes, map);
+                p.targetInfo.modeInfoIdx = Remap(p.targetInfo.modeInfoIdx, modes, keptModes, map);
+                keptPaths.Add(p);
+            }
+            if (keptPaths.Count == paths.Length || keptPaths.Count == 0) return -1;
+
+            if (savedPaths == null) { savedPaths = paths; savedModes = modes; }
+            return SetDisplayConfig((uint)keptPaths.Count, keptPaths.ToArray(), (uint)keptModes.Count, keptModes.ToArray(),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
         }
 
-        // Stage = record the change; Apply() then makes all staged changes at once (one flicker, not several).
-        public static int StageDetach(string device)
+        // Puts back the exact saved layout. If that fails (e.g. after a reboot), falls back to
+        // Windows' own "Extend" layout, as Win+P would. Returns 0 if either worked.
+        public static int Restore()
         {
-            var dm = NewMode();
-            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            return ChangeDisplaySettingsEx(device, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+            int rc = -2;
+            if (savedPaths != null)
+            {
+                rc = SetDisplayConfig((uint)savedPaths.Length, savedPaths, (uint)savedModes.Length, savedModes,
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            }
+            if (rc != 0) rc = ExtendAll();
+            if (rc == 0) { savedPaths = null; savedModes = null; }
+            return rc;
         }
 
-        public static int StageAttach(string device, int x, int y, int width, int height, int frequency, int bits)
+        public static int ExtendAll()
         {
-            var dm = NewMode();
-            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            dm.dmPositionX = x; dm.dmPositionY = y;
-            dm.dmPelsWidth = (uint)width; dm.dmPelsHeight = (uint)height;
-            if (frequency > 1) { dm.dmFields |= DM_DISPLAYFREQUENCY; dm.dmDisplayFrequency = (uint)frequency; }
-            if (bits > 0) { dm.dmFields |= DM_BITSPERPEL; dm.dmBitsPerPel = (uint)bits; }
-            return ChangeDisplaySettingsEx(device, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+            return SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
         }
 
-        public static int Apply()
+        // Saved layout as text, so it survives a crash of this tool.
+        public static string SavedAsText()
         {
-            return ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            if (savedPaths == null) return "";
+            return Convert.ToBase64String(ToBytes(savedPaths)) + "|" + Convert.ToBase64String(ToBytes(savedModes));
+        }
+
+        public static void LoadSaved(string text)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text)) return;
+                var parts = text.Split('|');
+                if (parts.Length != 2) return;
+                savedPaths = FromBytes<Native.PATH_INFO>(Convert.FromBase64String(parts[0]));
+                savedModes = FromBytes<Native.MODE_INFO>(Convert.FromBase64String(parts[1]));
+            }
+            catch { savedPaths = null; savedModes = null; }
+        }
+
+        static byte[] ToBytes<T>(T[] items) where T : struct
+        {
+            int size = Marshal.SizeOf(typeof(T));
+            var buf = new byte[size * items.Length];
+            IntPtr p = Marshal.AllocHGlobal(size);
+            try
+            {
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Marshal.StructureToPtr(items[i], p, false);
+                    Marshal.Copy(p, buf, i * size, size);
+                }
+            }
+            finally { Marshal.FreeHGlobal(p); }
+            return buf;
+        }
+
+        static T[] FromBytes<T>(byte[] buf) where T : struct
+        {
+            int size = Marshal.SizeOf(typeof(T));
+            var items = new T[buf.Length / size];
+            IntPtr p = Marshal.AllocHGlobal(size);
+            try
+            {
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Marshal.Copy(buf, i * size, p, size);
+                    items[i] = (T)Marshal.PtrToStructure(p, typeof(T));
+                }
+            }
+            finally { Marshal.FreeHGlobal(p); }
+            return items;
         }
     }
 
@@ -466,6 +560,7 @@ $script:Detached = @{}      # device name -> saved position/mode, while disconne
 $script:StatePath = Join-Path $script:ConfigDir 'disconnected.json'
 $script:RescanIn = 0        # ticks until the monitor list is re-read after a change
 $script:EdgeTicks = 0
+$script:TurnOffRetryAt = [datetime]::MinValue
 
 function Test-Disconnect([string]$name) { $script:Config.disconnect -contains $name }
 
@@ -473,35 +568,35 @@ function Save-DetachedState {
     try {
         if ($script:Detached.Count -eq 0) { Remove-Item $script:StatePath -ErrorAction SilentlyContinue; return }
         if (-not (Test-Path $script:ConfigDir)) { New-Item -ItemType Directory -Path $script:ConfigDir | Out-Null }
-        ConvertTo-Json -InputObject @($script:Detached.Values) | Set-Content -Path $script:StatePath -Encoding UTF8
+        $state = [ordered]@{
+            layout   = [MonitorBlanker.Topology]::SavedAsText()
+            monitors = @($script:Detached.Values)
+        }
+        ConvertTo-Json -InputObject $state -Depth 4 | Set-Content -Path $script:StatePath -Encoding UTF8
     } catch {}
 }
 
 function Disconnect-Screens($list, [string]$why) {
-    $staged = @()
-    foreach ($s in $list) {
-        if ($s.Primary -or $script:Detached.ContainsKey($s.Name)) { continue }
-        $m = [MonitorBlanker.DisplayCtl]::GetMode($s.Name)
-        $rc = -1
-        if ($m) { $rc = [MonitorBlanker.DisplayCtl]::StageDetach($s.Name) }
-        if (-not $m -or $rc -ne 0) {
-            Write-Log "$($s.Label): Windows refused to turn it off (code $rc); blanking instead"
-            Blank-Screen $s $why
-            continue
-        }
-        $script:Detached[$s.Name] = [pscustomobject]@{
-            Name = $s.Name; Label = $s.Label; X = $m[0]; Y = $m[1]; W = $m[2]; H = $m[3]; Freq = $m[4]; Bits = $m[5]
-        }
-        $staged += $s
-    }
-    if ($staged.Count -eq 0) { return }
+    $targets = @($list | Where-Object { -not $_.Primary -and -not $script:Detached.ContainsKey($_.Name) })
+    if ($targets.Count -eq 0) { return }
+    $labels = ($targets | ForEach-Object { $_.Label }) -join ', '
 
-    $rc = [MonitorBlanker.DisplayCtl]::Apply()
+    $rc = [MonitorBlanker.Topology]::TurnOff([string[]]@($targets | ForEach-Object { $_.Name }))
+    if ($rc -ne 0) {
+        Write-Log "Windows refused to turn off $labels (code $rc); blanking instead, will retry in 10 minutes"
+        $script:TurnOffRetryAt = (Get-Date).AddMinutes(10)
+        foreach ($s in $targets) { if (-not $s.Overlay.IsBlanked) { Blank-Screen $s $why } }
+        return
+    }
+
+    foreach ($s in $targets) {
+        $script:Detached[$s.Name] = [pscustomobject]@{
+            Name = $s.Name; Label = $s.Label; X = $s.Bounds.X; Y = $s.Bounds.Y; W = $s.Bounds.Width; H = $s.Bounds.Height
+        }
+        $s.Overlay.Unblank()
+    }
     Save-DetachedState
-    foreach ($s in $staged) { $s.Overlay.Unblank() }
-    $note = ''
-    if ($rc -ne 0) { $note = " (Windows returned $rc)" }
-    Write-Log ("Turned off " + (($staged | ForEach-Object { $_.Label }) -join ', ') + $why + $note)
+    Write-Log "Turned off $labels$why"
     $script:RescanIn = 4
     $script:MenuDirty = $true
     Update-TrayText
@@ -509,15 +604,10 @@ function Disconnect-Screens($list, [string]$why) {
 
 function Connect-All([string]$why) {
     if ($script:Detached.Count -eq 0) { return }
-    $recs = @($script:Detached.Values)
-    foreach ($r in $recs) {
-        $rc = [MonitorBlanker.DisplayCtl]::StageAttach([string]$r.Name, [int]$r.X, [int]$r.Y, [int]$r.W, [int]$r.H, [int]$r.Freq, [int]$r.Bits)
-        if ($rc -ne 0) { Write-Log "$($r.Label): Windows refused to reconnect it (code $rc)" }
-    }
-    $rc = [MonitorBlanker.DisplayCtl]::Apply()
-    $note = ''
-    if ($rc -ne 0) { $note = " (Windows returned $rc)" }
-    Write-Log ("Turned back on " + (($recs | ForEach-Object { $_.Label }) -join ', ') + ": $why" + $note)
+    $labels = (@($script:Detached.Values) | ForEach-Object { $_.Label }) -join ', '
+    $rc = [MonitorBlanker.Topology]::Restore()
+    if ($rc -eq 0) { Write-Log "Turned back on $($labels): $why" }
+    else { Write-Log "Couldn't turn $labels back on (code $rc). Press Win+P and choose Extend." }
     $script:Detached.Clear()
     Save-DetachedState
     $script:RescanIn = 8
@@ -529,9 +619,13 @@ function Connect-All([string]$why) {
 function Restore-DetachedFromFile {
     if (-not (Test-Path $script:StatePath)) { return }
     try {
-        $recs = Get-Content $script:StatePath -Raw | ConvertFrom-Json
-        foreach ($r in $recs) { $script:Detached[[string]$r.Name] = $r }
+        $st = Get-Content $script:StatePath -Raw | ConvertFrom-Json
+        $recs = $st.monitors
+        if ($null -eq $recs) { $recs = $st }                      # file from an older version
+        if ($st.layout) { [MonitorBlanker.Topology]::LoadSaved([string]$st.layout) }
+        foreach ($r in $recs) { if ($r.Name) { $script:Detached[[string]$r.Name] = $r } }
         if ($script:Detached.Count -gt 0) { Connect-All 'left off last time' }
+        else { Remove-Item $script:StatePath -ErrorAction SilentlyContinue }
     } catch { Write-Log "Couldn't read $($script:StatePath): $($_.Exception.Message)" }
 }
 
@@ -572,17 +666,21 @@ function Toggle-Off {
 }
 
 
+function Get-TurnOffGroup {
+    @($script:Screens | Where-Object { (Test-Disconnect $_.Name) -and -not $_.Primary -and -not $script:Detached.ContainsKey($_.Name) })
+}
+
 function Blank-IdleNow {
     $active = Get-ActiveScreens
-    $off = @()
-    foreach ($s in $script:Screens) {
-        if ($script:Detached.ContainsKey($s.Name)) { continue }
-        if (((Test-Enabled $s.Name) -or (Test-Disconnect $s.Name)) -and -not $active.ContainsKey($s.Name)) {
-            if ((Test-Disconnect $s.Name) -and -not $s.Primary) { $off += $s }
-            elseif (-not $s.Overlay.IsBlanked) { Blank-Screen $s ' (manual)' }
-        }
+    $group = Get-TurnOffGroup
+    $groupInUse = @($group | Where-Object { $active.ContainsKey($_.Name) }).Count -gt 0
+    if ($group.Count -gt 0 -and -not $groupInUse) {
+        Disconnect-Screens $group ' (manual)'
     }
-    if ($off.Count -gt 0) { Disconnect-Screens $off ' (manual)' }
+    foreach ($s in $script:Screens) {
+        if ($script:Detached.ContainsKey($s.Name) -or $active.ContainsKey($s.Name) -or $s.Overlay.IsBlanked) { continue }
+        if ((Test-Enabled $s.Name) -or (Test-Disconnect $s.Name)) { Blank-Screen $s ' (manual)' }
+    }
 }
 
 function Show-Identify {
@@ -768,7 +866,7 @@ function Build-Menu {
     [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
     $offMenu = New-Object System.Windows.Forms.ToolStripMenuItem('Turn off instead of blanking')
-    foreach ($txt in @('Disconnects the monitor so it sleeps and the GPU can idle.', 'Back on: Ctrl+Alt+M, tray icon, or push the mouse at its edge.')) {
+    foreach ($txt in @('Ticked monitors turn off together once all of them are idle,', 'so they sleep and the GPU can idle. Their layout is kept.', 'Back on: Ctrl+Alt+M, tray icon, or push the mouse at their edge.')) {
         $h = New-Object System.Windows.Forms.ToolStripMenuItem($txt); $h.Enabled = $false
         [void]$offMenu.DropDownItems.Add($h)
     }
@@ -950,7 +1048,6 @@ $script:Timer.Add_Tick({
             return
         }
         $active = Get-ActiveScreens
-        $off = @()
         foreach ($s in $script:Screens) {
             if ($script:Detached.ContainsKey($s.Name)) { continue }
             if ($active.ContainsKey($s.Name)) {
@@ -960,10 +1057,19 @@ $script:Timer.Add_Tick({
             }
             if ($script:Paused -or $s.Overlay.IsBlanked -or -not ((Test-Enabled $s.Name) -or (Test-Disconnect $s.Name))) { continue }
             if (($now - $s.LastActive).TotalSeconds -ge $script:Config.timeoutSec) {
-                if ((Test-Disconnect $s.Name) -and -not $s.Primary) { $off += $s } else { Blank-Screen $s '' }
+                Blank-Screen $s ''
             }
         }
-        if ($off.Count -gt 0) { Disconnect-Screens $off '' }
+
+        # Monitors ticked under "Turn off" go off together, once every one of them is idle.
+        $group = Get-TurnOffGroup
+        if (-not $script:Paused -and $group.Count -gt 0 -and $now -ge $script:TurnOffRetryAt) {
+            $allIdle = $true
+            foreach ($g in $group) {
+                if ($active.ContainsKey($g.Name) -or ($now - $g.LastActive).TotalSeconds -lt $script:Config.timeoutSec) { $allIdle = $false }
+            }
+            if ($allIdle) { Disconnect-Screens $group '' }
+        }
     } catch {}
 })
 
