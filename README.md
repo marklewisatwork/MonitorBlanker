@@ -1,0 +1,2 @@
+# MonitorBlanker
+Selectively Blanks Monitors
